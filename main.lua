@@ -5,13 +5,35 @@
 
 	Funcionalidades:
 	- Tela de loading customizada (barra 0% -> 100% em ~2s, sobe e some, GUI aparece com fade)
-	- Aba única "Utilidades" com:
-		- Toggle "Lock" -> trava o personagem na posição em que estava quando ativado
-		  (Tween contínuo em Heartbeat, velocidade ~100k studs/s)
-		- Toggle "Farm Automático" -> monitora dano do personagem; ao tomar dano,
-		  foge para a borda do mapa mais distante (entre duas bordas fixas) e trava
-		  lá; destrava sozinho após 15s sem tomar dano; sobrevive a morte/respawn
+
+	- Aba "Auto-Farm":
+		- Toggle "Auto-Farm" -> ciclo 100% automático: fica parado e seguro na
+		  zona segura (com anti-afk local); quando o próprio jogo (buraco negro)
+		  teleporta o personagem para a zona de perigo (Y < -12), o script trava
+		  (lock) no ponto de farm até morrer/ser teleportado, e reinicia o ciclo
+		  sozinho, inclusive após respawns — pensado para farmar 100% AFK.
+
+	- Aba "Utilidades":
+		- Toggle "Lock" -> trava o personagem na posição em que estava quando
+		  ativado (Tween contínuo em Heartbeat, velocidade ~100k studs/s)
+		- Toggle "Anti-Buraco Negro" -> Lock dinâmico: trava a posição, mas o
+		  ponto travado acompanha o movimento do jogador (WASD/joystick via
+		  Humanoid.MoveDirection), permitindo andar livremente dentro do buraco
+		  negro sem ser puxado
+		- Toggle "Anti-Void / Anti-Dano" -> ao tomar dano ou cair na altura de
+		  Y <= -18.21, TP INSTANTÂNEO (sem tween) para Vector3.new(8.82, -18.21,
+		  22.64). Reconecta sozinho após resets/respawns via CharacterAdded +
+		  watchdog, para nunca "parar de pegar" depois de morrer.
 		- Toggle "Anti-AFK" -> movimenta levemente o personagem a cada 3 minutos
+		- Toggle "ESP de Players" -> caixa + linha (tracer) + nome + distância
+		  para todos os jogadores do servidor, via Drawing API
+
+	- Aba "Webhook":
+		- Envia uma mensagem para um webhook do Discord informado pelo usuário.
+		  NUNCA envia nada automaticamente — só dispara ao clicar em "Enviar
+		  Mensagem". Pode incluir mensagem customizada, nick do jogador e/ou
+		  link para entrar no servidor atual.
+
 	- Tema customizado roxo / azul escuro / preto
 	- Keybind K (PC) para abrir/fechar a UI
 	- Botão flutuante 60x60 com "Y" (mobile e PC) para reabrir quando minimizado, arrastável
@@ -331,29 +353,36 @@ PlayLoadingScreen(function()
 	end)
 
 	----------------------------------------------------------------
-	-- ABA ÚNICA: UTILIDADES
+	-- ABA: AUTO-FARM
 	----------------------------------------------------------------
-	local Tab = Window:CreateTab("Utilidades", 4483362458)
-
-	Tab:CreateSection("Automação")
+	local FarmTab = Window:CreateTab("Auto-Farm", 4483362458)
+	FarmTab:CreateSection("Ciclo Automático")
 
 	----------------------------------------------------------------
-	-- ESTADO / CONTROLE DE THREADS
+	-- ABA: UTILIDADES
+	----------------------------------------------------------------
+	local UtilTab = Window:CreateTab("Utilidades", 4483362458)
+	UtilTab:CreateSection("Movimento")
+
+	----------------------------------------------------------------
+	-- ABA: WEBHOOK
+	----------------------------------------------------------------
+	local WebhookTab = Window:CreateTab("Webhook", 4483362458)
+	WebhookTab:CreateSection("Enviar para Discord")
+
+	----------------------------------------------------------------
+	-- CONSTANTES GERAIS
 	----------------------------------------------------------------
 	local FARM_SPEED = 100000 -- studs/segundo (movimento praticamente instantâneo)
 	local ANTIAFK_INTERVAL = 180 -- 3 minutos
 
-	local lockEnabled = false
-	local antiAfkEnabled = false
-	local dodgeFarmEnabled = false
+	local SAFE_SPOT = Vector3.new(151.99, 10.53, 67.32)   -- zona segura (lobby)
+	local DANGER_SPOT = Vector3.new(-1.06, -12.00, 39.30) -- zona de perigo / ponto de farm
+	local DANGER_Y_THRESHOLD = -12 -- Y menor que isso já conta como "zona de perigo"
 
-	local lockConnection = nil -- RBXScriptConnection (Heartbeat) do Lock
-	local antiAfkThread = nil
-
-	-- Posição travada do Lock: preenchida no exato momento em que o toggle é ativado,
-	-- com a posição ATUAL do personagem naquele instante.
-	local lockedCFrame = nil
-
+	----------------------------------------------------------------
+	-- HELPERS DE PERSONAGEM
+	----------------------------------------------------------------
 	local function getCharacterParts()
 		local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
 		local humanoid = character:FindFirstChildOfClass("Humanoid")
@@ -363,7 +392,6 @@ PlayLoadingScreen(function()
 
 	-- Variante não-bloqueante para uso dentro de loops de Heartbeat: nunca espera
 	-- (:Wait()) pelo personagem, apenas retorna nil se ele ainda não existir.
-	-- Evita travar um frame inteiro durante o instante de respawn.
 	local function tryGetCharacterParts()
 		local character = LocalPlayer.Character
 		if not character then return nil, nil, nil end
@@ -373,9 +401,9 @@ PlayLoadingScreen(function()
 	end
 
 	-- Empurra rootPart até targetCFrame usando tween de velocidade ~100k studs/s.
-	-- Reutilizável tanto pelo Lock quanto pelo Farm Automático (esquiva de dano).
-	-- tweenHandle é uma tabela com campo .current, usada para conseguir cancelar
-	-- o tween anterior de cada sistema de forma independente.
+	-- Reutilizado por todos os sistemas de travamento (Lock, Auto-Farm, Anti-Void, Anti-Buraco).
+	-- tweenHandle é uma tabela { current = Tween|nil } usada para cancelar o tween
+	-- anterior de cada sistema de forma independente.
 	local function pushTowards(rootPart, targetCFrame, tweenHandle)
 		local distance = (rootPart.Position - targetCFrame.Position).Magnitude
 
@@ -401,10 +429,21 @@ PlayLoadingScreen(function()
 		tween:Play()
 	end
 
+	local function cframeFacing(rootPart, position)
+		local lookVector = rootPart.CFrame.LookVector
+		if lookVector.Magnitude == 0 then
+			lookVector = Vector3.new(0, 0, -1)
+		end
+		return CFrame.new(position, position + lookVector)
+	end
+
 	----------------------------------------------------------------
-	-- LOCK (antigo "Auto-Farm (Ficar no Lobby)")
+	-- LOCK (Utilidades)
 	-- Trava o personagem na posição em que estava quando o toggle foi ligado.
 	----------------------------------------------------------------
+	local lockEnabled = false
+	local lockConnection = nil
+	local lockedCFrame = nil
 	local lockTweenHandle = { current = nil }
 
 	local function startLock()
@@ -417,8 +456,6 @@ PlayLoadingScreen(function()
 			return
 		end
 
-		-- Salva a localização exata (posição + orientação) de onde o personagem
-		-- estava no momento em que o toggle foi ativado.
 		lockedCFrame = rootPart.CFrame
 
 		lockConnection = RunService.Heartbeat:Connect(function()
@@ -456,172 +493,345 @@ PlayLoadingScreen(function()
 	end
 
 	----------------------------------------------------------------
-	-- FARM AUTOMÁTICO (esquiva de dano entre as duas bordas do mapa)
+	-- ANTI-VOID / ANTI-DANO (Utilidades)
 	--
-	-- Regras:
-	-- 1) Monitora dano do personagem continuamente (mesmo após morte/respawn).
-	-- 2) Ao tomar dano: identifica qual borda está mais PERTO do personagem
-	--    agora, e vai (tween 100k) para a OUTRA borda (a mais longe/segura),
-	--    travando nela (reforçando a cada frame, igual o Lock).
-	-- 3) Se ficar 15s sem tomar dano: destrava (libera o personagem).
-	-- 4) Se tomar dano de novo (travado ou não): repete o processo, escolhendo
-	--    de novo a borda mais perto para fugir para a outra.
-	-- 5) Continua funcionando através de mortes/respawns, só para quando o
-	--    toggle é desligado manualmente.
+	-- Enquanto ativado: se o personagem tomar dano OU se a altura (Y) ficar
+	-- abaixo de ANTIVOID_Y_THRESHOLD, ele é TELEPORTADO INSTANTANEAMENTE
+	-- (sem tween, TP direto) para ANTIVOID_SPOT. Não é travamento permanente:
+	-- é um resgate pontual — assim que chega lá, solta o personagem normalmente.
+	--
+	-- Sobrevive a resets/respawns: reconecta automaticamente no personagem
+	-- novo através do CharacterAdded, e também confirma a conexão a cada
+	-- segundo (watchdog) para o caso do CharacterAdded disparar antes do
+	-- Humanoid existir de fato.
 	----------------------------------------------------------------
-	local BORDER_A = Vector3.new(0.97, -13.30, 913.15)
-	local BORDER_B = Vector3.new(-0.15, 14.66, -798.49)
-	local NO_DAMAGE_UNLOCK_TIME = 15 -- segundos sem tomar dano até destravar
+	local ANTIVOID_SPOT = Vector3.new(8.82, -18.21, 22.64)
+	local ANTIVOID_Y_THRESHOLD = -18.21 -- Y menor ou igual a este valor já conta como perigo/queda
 
-	local dodgeCharacterConnections = {} -- conexões ligadas ao personagem atual (HealthChanged etc)
-	local dodgeCharacterAddedConnection = nil
-	local dodgeHeartbeatConnection = nil
-	local dodgeTweenHandle = { current = nil }
+	local antiVoidEnabled = false
+	local antiVoidHeartbeat = nil
+	local antiVoidWatchdog = nil
+	local antiVoidCharConn = {}
+	local antiVoidCharAddedConn = nil
+	local antiVoidLastHealth = nil
+	local antiVoidHookedHumanoid = nil -- referência ao Humanoid atualmente monitorado
 
-	local dodgeLockedCFrame = nil -- posição travada atual do farm automático (nil = destravado)
-	local dodgeLastDamageTime = 0
-	local dodgeLastHealth = nil
-
-	local function disconnectDodgeCharacterConnections()
-		for _, conn in ipairs(dodgeCharacterConnections) do
+	local function disconnectAntiVoidCharConnections()
+		for _, conn in ipairs(antiVoidCharConn) do
 			conn:Disconnect()
 		end
-		dodgeCharacterConnections = {}
+		antiVoidCharConn = {}
+		antiVoidHookedHumanoid = nil
 	end
 
-	-- Escolhe a borda mais próxima do personagem e retorna a OUTRA (a de fuga)
-	local function pickEscapeBorder(currentPosition)
-		local distA = (currentPosition - BORDER_A).Magnitude
-		local distB = (currentPosition - BORDER_B).Magnitude
-
-		if distA <= distB then
-			return BORDER_B -- A é a mais perto (perigo) -> foge para B
-		else
-			return BORDER_A -- B é a mais perto (perigo) -> foge para A
-		end
-	end
-
-	local function dodgeLockTo(rootPart, targetPosition)
+	-- TP instantâneo (sem tween) para o ponto de resgate, na altura exata dele.
+	local function rescueToAntiVoidSpot(rootPart)
 		local lookVector = rootPart.CFrame.LookVector
 		if lookVector.Magnitude == 0 then
 			lookVector = Vector3.new(0, 0, -1)
 		end
-		dodgeLockedCFrame = CFrame.new(targetPosition, targetPosition + lookVector)
+		rootPart.CFrame = CFrame.new(ANTIVOID_SPOT, ANTIVOID_SPOT + lookVector)
 	end
 
-	local function onCharacterTookDamage(rootPart)
-		dodgeLastDamageTime = os.clock()
-
-		if not rootPart then return end
-
-		local escapeBorder = pickEscapeBorder(rootPart.Position)
-		dodgeLockTo(rootPart, escapeBorder)
-	end
-
-	local function hookDodgeCharacter(character)
-		disconnectDodgeCharacterConnections()
+	local function hookAntiVoidCharacter(character)
+		disconnectAntiVoidCharConnections()
 
 		local humanoid = character:FindFirstChildOfClass("Humanoid")
-		local rootPart = character:FindFirstChild("HumanoidRootPart")
 
-		if not humanoid or not rootPart then
+		if not humanoid then
+			-- Ainda não existe (respawn muito recente): o watchdog em startAntiVoid
+			-- tenta de novo a cada 1s até o Humanoid aparecer, sem bloquear nada aqui.
 			return
 		end
 
-		dodgeLastHealth = humanoid.Health
+		antiVoidHookedHumanoid = humanoid
+		antiVoidLastHealth = humanoid.Health
 
 		local healthConn = humanoid.HealthChanged:Connect(function(newHealth)
-			if not dodgeFarmEnabled then return end
+			if not antiVoidEnabled then return end
 
-			-- Só conta como "dano" se a vida DIMINUIU em relação ao valor anterior
-			if dodgeLastHealth and newHealth < dodgeLastHealth then
-				local _, _, currentRoot = tryGetCharacterParts()
-				onCharacterTookDamage(currentRoot)
+			if antiVoidLastHealth and newHealth < antiVoidLastHealth and newHealth > 0 then
+				local _, _, rootPart = tryGetCharacterParts()
+				if rootPart then
+					rescueToAntiVoidSpot(rootPart)
+				end
 			end
 
-			dodgeLastHealth = newHealth
+			antiVoidLastHealth = newHealth
 		end)
-		table.insert(dodgeCharacterConnections, healthConn)
-
-		-- Quando o personagem morre, apenas soltamos o travamento atual;
-		-- o monitoramento continua ativo e volta a funcionar no respawn.
-		local diedConn = humanoid.Died:Connect(function()
-			dodgeLockedCFrame = nil
-		end)
-		table.insert(dodgeCharacterConnections, diedConn)
+		table.insert(antiVoidCharConn, healthConn)
 	end
 
-	local function startDodgeFarm()
-		if dodgeHeartbeatConnection then return end
+	local function startAntiVoid()
+		if antiVoidHeartbeat then return end
 
-		-- Monitora o personagem atual e também troca de "alvo" automaticamente
-		-- toda vez que o personagem for recriado (morte/respawn), sem que o
-		-- usuário precise reativar o toggle.
 		local character = LocalPlayer.Character
 		if character then
-			hookDodgeCharacter(character)
+			hookAntiVoidCharacter(character)
 		end
 
-		dodgeCharacterAddedConnection = LocalPlayer.CharacterAdded:Connect(function(newCharacter)
-			if not dodgeFarmEnabled then return end
-			dodgeLockedCFrame = nil -- personagem novo: solta o travamento antigo
-			task.wait(0.5) -- pequena espera para HumanoidRootPart existir
-			hookDodgeCharacter(newCharacter)
+		antiVoidCharAddedConn = LocalPlayer.CharacterAdded:Connect(function(newCharacter)
+			if not antiVoidEnabled then return end
+			hookAntiVoidCharacter(newCharacter)
 		end)
 
-		dodgeHeartbeatConnection = RunService.Heartbeat:Connect(function()
+		-- Watchdog: garante que o Anti-Void sempre está monitorando o Humanoid
+		-- do personagem ATUAL, mesmo se o CharacterAdded disparar cedo demais
+		-- ou for perdido por qualquer motivo (é a causa mais comum de "para de
+		-- funcionar depois de resetar").
+		antiVoidWatchdog = task.spawn(function()
+			while antiVoidEnabled do
+				task.wait(1)
+				local character = LocalPlayer.Character
+				if character then
+					local humanoid = character:FindFirstChildOfClass("Humanoid")
+					if humanoid and humanoid ~= antiVoidHookedHumanoid then
+						hookAntiVoidCharacter(character)
+					end
+				end
+			end
+		end)
+
+		antiVoidHeartbeat = RunService.Heartbeat:Connect(function()
 			local success, err = pcall(function()
 				local character, humanoid, rootPart = tryGetCharacterParts()
 				if not rootPart or not humanoid or humanoid.Health <= 0 then
 					return
 				end
 
-				-- Destrava automaticamente após 15s sem tomar dano
-				if dodgeLockedCFrame and (os.clock() - dodgeLastDamageTime) >= NO_DAMAGE_UNLOCK_TIME then
-					dodgeLockedCFrame = nil
-					if dodgeTweenHandle.current then
-						dodgeTweenHandle.current:Cancel()
-						dodgeTweenHandle.current = nil
-					end
-				end
-
-				-- Enquanto travado, reforça a posição a cada frame (igual o Lock)
-				if dodgeLockedCFrame then
-					pushTowards(rootPart, dodgeLockedCFrame, dodgeTweenHandle)
+				-- Também resgata proativamente se a altura já estiver no limite de
+				-- perigo, mesmo sem ter tomado dano naquele frame (ex: caiu por
+				-- outro motivo, ou o HealthChanged não disparou a tempo).
+				if rootPart.Position.Y <= ANTIVOID_Y_THRESHOLD then
+					rescueToAntiVoidSpot(rootPart)
 				end
 			end)
 
 			if not success then
-				warn("Yazy Hub | Farm Automático erro: " .. tostring(err))
+				warn("Yazy Hub | Anti-Void erro: " .. tostring(err))
 			end
 		end)
 	end
 
-	local function stopDodgeFarm()
-		dodgeFarmEnabled = false
-
-		if dodgeHeartbeatConnection then
-			dodgeHeartbeatConnection:Disconnect()
-			dodgeHeartbeatConnection = nil
+	local function stopAntiVoid()
+		antiVoidEnabled = false
+		if antiVoidHeartbeat then
+			antiVoidHeartbeat:Disconnect()
+			antiVoidHeartbeat = nil
 		end
-		if dodgeCharacterAddedConnection then
-			dodgeCharacterAddedConnection:Disconnect()
-			dodgeCharacterAddedConnection = nil
+		if antiVoidCharAddedConn then
+			antiVoidCharAddedConn:Disconnect()
+			antiVoidCharAddedConn = nil
 		end
-		disconnectDodgeCharacterConnections()
-
-		if dodgeTweenHandle.current then
-			dodgeTweenHandle.current:Cancel()
-			dodgeTweenHandle.current = nil
-		end
-
-		dodgeLockedCFrame = nil
-		dodgeLastHealth = nil
+		disconnectAntiVoidCharConnections()
+		antiVoidLastHealth = nil
+		antiVoidWatchdog = nil -- a própria condição do while encerra a thread
 	end
 
 	----------------------------------------------------------------
-	-- ANTI-AFK
+	-- ANTI-BURACO NEGRO (Lock dinâmico) (Utilidades)
+	--
+	-- Funciona como o Lock, mas em vez de travar num ponto FIXO, o ponto
+	-- travado se atualiza sempre que o jogador tenta se mover (WASD no PC
+	-- ou joystick no mobile via Humanoid.MoveDirection). Assim o "puxão" do
+	-- buraco negro é anulado a cada frame, mas o jogador ainda consegue
+	-- andar livremente, porque o alvo do travamento acompanha o movimento.
 	----------------------------------------------------------------
+	local antiBlackHoleEnabled = false
+	local antiBlackHoleConnection = nil
+	local antiBlackHoleTweenHandle = { current = nil }
+	local antiBlackHoleAnchor = nil -- CFrame "base" que é reforçado/deslocado a cada frame
+
+	local ANTIBH_MOVE_SPEED = 45 -- studs/segundo de deslocamento livre do jogador dentro do anti-void
+
+	local function startAntiBlackHole()
+		if antiBlackHoleConnection then return end
+
+		local character, humanoid, rootPart = getCharacterParts()
+		if not rootPart or not humanoid then
+			warn("Yazy Hub | Anti-Buraco Negro: personagem não encontrado, abortando ativação.")
+			antiBlackHoleEnabled = false
+			return
+		end
+
+		antiBlackHoleAnchor = rootPart.CFrame
+		local lastStep = os.clock()
+
+		antiBlackHoleConnection = RunService.Heartbeat:Connect(function()
+			local success, err = pcall(function()
+				if not rootPart or not rootPart.Parent then
+					character, humanoid, rootPart = tryGetCharacterParts()
+				end
+
+				if not rootPart or not humanoid or humanoid.Health <= 0 then
+					lastStep = os.clock()
+					return
+				end
+
+				local now = os.clock()
+				local dt = math.min(now - lastStep, 0.1) -- limita dt para evitar saltos após lag/pausa
+				lastStep = now
+
+				-- MoveDirection reflete tanto WASD (PC) quanto o joystick virtual (mobile)
+				local moveDirection = humanoid.MoveDirection
+				if moveDirection.Magnitude > 0.05 then
+					-- Desloca o ponto-âncora na direção do input, para "andar" mesmo travado
+					antiBlackHoleAnchor = antiBlackHoleAnchor + (moveDirection * ANTIBH_MOVE_SPEED * dt)
+				end
+
+				-- Reforça a posição no ponto-âncora atual, anulando o puxão do buraco negro
+				pushTowards(rootPart, antiBlackHoleAnchor, antiBlackHoleTweenHandle)
+			end)
+
+			if not success then
+				warn("Yazy Hub | Anti-Buraco Negro erro: " .. tostring(err))
+			end
+		end)
+	end
+
+	local function stopAntiBlackHole()
+		antiBlackHoleEnabled = false
+		if antiBlackHoleConnection then
+			antiBlackHoleConnection:Disconnect()
+			antiBlackHoleConnection = nil
+		end
+		if antiBlackHoleTweenHandle.current then
+			antiBlackHoleTweenHandle.current:Cancel()
+			antiBlackHoleTweenHandle.current = nil
+		end
+		antiBlackHoleAnchor = nil
+	end
+
+	----------------------------------------------------------------
+	-- AUTO-FARM (aba Auto-Farm)
+	--
+	-- Ciclo totalmente automático, pensado para farmar AFK:
+	-- 1) Enquanto o personagem está na ZONA SEGURA (perto de SAFE_SPOT em Y),
+	--    fica parado ali, sem tomar dano, com um anti-afk leve local.
+	-- 2) O PRÓPRIO JOGO teleporta o personagem para a zona de perigo em
+	--    algum momento (mecânica do buraco negro). O script apenas monitora
+	--    a altura (Y) o tempo todo.
+	-- 3) Assim que Y < DANGER_Y_THRESHOLD (entrou na zona de perigo), o
+	--    Auto-Farm TRAVA (lock) o personagem em DANGER_SPOT até ele morrer
+	--    ou ser teleportado pelo jogo novamente.
+	-- 4) Ao detectar morte/respawn ou ao sair da zona de perigo, destrava e
+	--    volta a monitorar — reiniciando o ciclo automaticamente, para
+	--    sempre, sem qualquer intervenção manual.
+	----------------------------------------------------------------
+	local autoFarmEnabled = false
+	local autoFarmHeartbeat = nil
+	local autoFarmTweenHandle = { current = nil }
+	local autoFarmCharAddedConn = nil
+
+	-- Estados do ciclo: "safe" (na zona segura) ou "danger" (travado no perigo)
+	local autoFarmState = "safe"
+	local autoFarmLastAntiAfkTick = 0
+	local AUTOFARM_ANTIAFK_INTERVAL = 180 -- 3 minutos, igual ao Anti-AFK manual
+
+	local function autoFarmEnterDanger(rootPart)
+		autoFarmState = "danger"
+	end
+
+	local function autoFarmEnterSafe()
+		autoFarmState = "safe"
+		autoFarmLastAntiAfkTick = os.clock()
+		if autoFarmTweenHandle.current then
+			autoFarmTweenHandle.current:Cancel()
+			autoFarmTweenHandle.current = nil
+		end
+	end
+
+	local function startAutoFarm()
+		if autoFarmHeartbeat then return end
+
+		autoFarmState = "safe"
+		autoFarmLastAntiAfkTick = os.clock()
+
+		-- Ao respawnar, reinicia o ciclo do zero (assume zona segura de novo)
+		autoFarmCharAddedConn = LocalPlayer.CharacterAdded:Connect(function()
+			if not autoFarmEnabled then return end
+			autoFarmEnterSafe()
+		end)
+
+		autoFarmHeartbeat = RunService.Heartbeat:Connect(function()
+			local success, err = pcall(function()
+				local character, humanoid, rootPart = tryGetCharacterParts()
+				if not rootPart or not humanoid or humanoid.Health <= 0 then
+					return
+				end
+
+				local currentY = rootPart.Position.Y
+
+				if autoFarmState == "safe" then
+					-- Fica parado na zona segura (o próprio Heartbeat + pequeno
+					-- reforço de posição evita drift, mas sem travar tween pesado)
+					if currentY < DANGER_Y_THRESHOLD then
+						-- O jogo já teleportou para a zona de perigo: inicia o farm
+						autoFarmEnterDanger(rootPart)
+					else
+						-- Anti-AFK leve local, para não tomar kick por inatividade
+						if os.clock() - autoFarmLastAntiAfkTick >= AUTOFARM_ANTIAFK_INTERVAL then
+							autoFarmLastAntiAfkTick = os.clock()
+							task.spawn(function()
+								local okAfk, errAfk = pcall(function()
+									local _, _, afkRoot = tryGetCharacterParts()
+									if not afkRoot then return end
+									local base = afkRoot.CFrame
+									local up = TweenService:Create(afkRoot, TweenInfo.new(0.4, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), { CFrame = base + Vector3.new(0, 1.5, 0) })
+									up:Play()
+									up.Completed:Wait()
+									local down = TweenService:Create(afkRoot, TweenInfo.new(0.4, Enum.EasingStyle.Sine, Enum.EasingDirection.In), { CFrame = base })
+									down:Play()
+									down.Completed:Wait()
+								end)
+								if not okAfk then
+									warn("Yazy Hub | Auto-Farm Anti-AFK erro: " .. tostring(errAfk))
+								end
+							end)
+						end
+					end
+				elseif autoFarmState == "danger" then
+					-- Travado em DANGER_SPOT até morrer ou ser teleportado pelo jogo.
+					local target = cframeFacing(rootPart, DANGER_SPOT)
+					pushTowards(rootPart, target, autoFarmTweenHandle)
+
+					-- Se o Y voltou a subir acima do limite (o jogo teleportou de
+					-- volta/TP de recompensa), considera o ciclo de perigo encerrado.
+					if currentY >= DANGER_Y_THRESHOLD then
+						autoFarmEnterSafe()
+					end
+				end
+			end)
+
+			if not success then
+				warn("Yazy Hub | Auto-Farm erro: " .. tostring(err))
+			end
+		end)
+	end
+
+	local function stopAutoFarm()
+		autoFarmEnabled = false
+		if autoFarmHeartbeat then
+			autoFarmHeartbeat:Disconnect()
+			autoFarmHeartbeat = nil
+		end
+		if autoFarmCharAddedConn then
+			autoFarmCharAddedConn:Disconnect()
+			autoFarmCharAddedConn = nil
+		end
+		if autoFarmTweenHandle.current then
+			autoFarmTweenHandle.current:Cancel()
+			autoFarmTweenHandle.current = nil
+		end
+		autoFarmState = "safe"
+	end
+
+	----------------------------------------------------------------
+	-- ANTI-AFK (Utilidades) — manual/geral, independente do Auto-Farm
+	----------------------------------------------------------------
+	local antiAfkEnabled = false
+	local antiAfkThread = nil
+
 	local function startAntiAfk()
 		if antiAfkThread then return end
 
@@ -637,7 +847,6 @@ PlayLoadingScreen(function()
 
 					local originalCFrame = rootPart.CFrame
 
-					-- Pequeno movimento vertical (sobe e desce) para simular atividade
 					local upTween = TweenService:Create(
 						rootPart,
 						TweenInfo.new(0.4, Enum.EasingStyle.Sine, Enum.EasingDirection.Out),
@@ -668,9 +877,316 @@ PlayLoadingScreen(function()
 	end
 
 	----------------------------------------------------------------
-	-- TOGGLES
+	-- ESP DE PLAYERS (Utilidades)
+	-- Caixa (box) + linha (tracer) + nome + distância, desenhados com
+	-- Roblox Drawing API (leve, não cria Parts/BillboardGui no mundo).
 	----------------------------------------------------------------
-	local LockToggle = Tab:CreateToggle({
+	local espEnabled = false
+	local espRenderConnection = nil
+	local espObjects = {} -- [player] = { box = Drawing, name = Drawing, tracer = Drawing, dist = Drawing }
+
+	local ESP_BOX_COLOR = Color3.fromRGB(150, 80, 240)
+	local ESP_TRACER_COLOR = Color3.fromRGB(120, 50, 220)
+	local ESP_TEXT_COLOR = Color3.fromRGB(235, 225, 250)
+
+	local function createEspDrawingsFor(player)
+		if espObjects[player] then return end
+		if player == LocalPlayer then return end
+
+		local ok, box = pcall(Drawing.new, "Square")
+		if not ok then return end -- executor sem suporte a Drawing: aborta ESP silenciosamente
+
+		box.Thickness = 1.5
+		box.Color = ESP_BOX_COLOR
+		box.Filled = false
+		box.Visible = false
+
+		local tracer = Drawing.new("Line")
+		tracer.Thickness = 1.5
+		tracer.Color = ESP_TRACER_COLOR
+		tracer.Visible = false
+
+		local nameText = Drawing.new("Text")
+		nameText.Size = 14
+		nameText.Center = true
+		nameText.Outline = true
+		nameText.Color = ESP_TEXT_COLOR
+		nameText.Visible = false
+
+		local distText = Drawing.new("Text")
+		distText.Size = 12
+		distText.Center = true
+		distText.Outline = true
+		distText.Color = ESP_TEXT_COLOR
+		distText.Visible = false
+
+		espObjects[player] = {
+			box = box,
+			tracer = tracer,
+			name = nameText,
+			dist = distText,
+		}
+	end
+
+	local function destroyEspDrawingsFor(player)
+		local objs = espObjects[player]
+		if not objs then return end
+		for _, drawing in pairs(objs) do
+			pcall(function() drawing:Remove() end)
+		end
+		espObjects[player] = nil
+	end
+
+	local function destroyAllEspDrawings()
+		for player, _ in pairs(espObjects) do
+			destroyEspDrawingsFor(player)
+		end
+		espObjects = {}
+	end
+
+	local function updateEsp()
+		local camera = workspace.CurrentCamera
+		if not camera then return end
+
+		local _, _, myRoot = tryGetCharacterParts()
+
+		for _, player in ipairs(Players:GetPlayers()) do
+			if player ~= LocalPlayer then
+				local character = player.Character
+				local targetRoot = character and character:FindFirstChild("HumanoidRootPart")
+				local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+				if not espObjects[player] then
+					createEspDrawingsFor(player)
+				end
+
+				local objs = espObjects[player]
+				if objs then
+					if targetRoot and humanoid and humanoid.Health > 0 then
+						local screenPos, onScreen = camera:WorldToViewportPoint(targetRoot.Position)
+
+						if onScreen and screenPos.Z > 0 then
+							-- Estima o tamanho da caixa com base na distância (perspectiva simples)
+							local scale = math.clamp(1200 / screenPos.Z, 20, 220)
+							local halfW, halfH = scale * 0.45, scale * 0.9
+
+							objs.box.Size = Vector2.new(halfW * 2, halfH * 2)
+							objs.box.Position = Vector2.new(screenPos.X - halfW, screenPos.Y - halfH)
+							objs.box.Visible = true
+
+							objs.tracer.From = Vector2.new(camera.ViewportSize.X / 2, camera.ViewportSize.Y)
+							objs.tracer.To = Vector2.new(screenPos.X, screenPos.Y + halfH)
+							objs.tracer.Visible = true
+
+							objs.name.Position = Vector2.new(screenPos.X, screenPos.Y - halfH - 16)
+							objs.name.Text = player.Name
+							objs.name.Visible = true
+
+							local distance = myRoot and (myRoot.Position - targetRoot.Position).Magnitude or nil
+							objs.dist.Position = Vector2.new(screenPos.X, screenPos.Y + halfH + 4)
+							objs.dist.Text = distance and (math.floor(distance) .. " studs") or ""
+							objs.dist.Visible = distance ~= nil
+						else
+							objs.box.Visible = false
+							objs.tracer.Visible = false
+							objs.name.Visible = false
+							objs.dist.Visible = false
+						end
+					else
+						objs.box.Visible = false
+						objs.tracer.Visible = false
+						objs.name.Visible = false
+						objs.dist.Visible = false
+					end
+				end
+			end
+		end
+
+		-- Remove Drawings de jogadores que saíram do servidor
+		for player, _ in pairs(espObjects) do
+			if not player.Parent then
+				destroyEspDrawingsFor(player)
+			end
+		end
+	end
+
+	local function startEsp()
+		if espRenderConnection then return end
+
+		if not Drawing then
+			warn("Yazy Hub | ESP: seu executor não suporta a Drawing API, ESP indisponível.")
+			espEnabled = false
+			return
+		end
+
+		espRenderConnection = RunService.RenderStepped:Connect(function()
+			local success, err = pcall(updateEsp)
+			if not success then
+				warn("Yazy Hub | ESP erro: " .. tostring(err))
+			end
+		end)
+	end
+
+	local function stopEsp()
+		espEnabled = false
+		if espRenderConnection then
+			espRenderConnection:Disconnect()
+			espRenderConnection = nil
+		end
+		destroyAllEspDrawings()
+	end
+
+	----------------------------------------------------------------
+	-- WEBHOOK (aba Webhook)
+	--
+	-- Envia uma mensagem para um webhook do Discord informado pelo próprio
+	-- usuário. NUNCA é enviado automaticamente — só dispara quando o usuário
+	-- clica no botão "Enviar". A mensagem pode incluir o nick do jogador e/ou
+	-- um link de convite para o servidor atual, além de um texto customizado.
+	----------------------------------------------------------------
+	local webhookUrl = ""
+	local webhookMessage = ""
+	local webhookIncludeNick = true
+	local webhookIncludeInviteLink = false
+
+	-- Função de request compatível com a maioria dos executores modernos
+	local httpRequestFunc = (syn and syn.request) or (fluxus and fluxus.request) or (http and http.request) or http_request or request
+
+	-- Gera um link de convite para o servidor/jogo ATUAL (não é um convite de
+	-- Discord — é um link do próprio Roblox que leva outras pessoas direto
+	-- para este servidor específico, via JobId).
+	local function getServerInviteLink()
+		local placeId = game.PlaceId
+		local jobId = game.JobId
+
+		if not jobId or jobId == "" then
+			return "https://www.roblox.com/games/" .. tostring(placeId)
+		end
+
+		return "https://www.roblox.com/games/start?placeId=" .. tostring(placeId) .. "&gameInstanceId=" .. tostring(jobId)
+	end
+
+	local function sendWebhook()
+		if webhookUrl == "" then
+			Rayfield:Notify({
+				Title = "Webhook",
+				Content = "Cole a URL do webhook antes de enviar.",
+				Duration = 5,
+			})
+			return
+		end
+
+		if not httpRequestFunc then
+			Rayfield:Notify({
+				Title = "Webhook",
+				Content = "Seu executor não suporta requests HTTP (request/http_request).",
+				Duration = 6,
+			})
+			return
+		end
+
+		local descriptionParts = {}
+
+		if webhookMessage ~= "" then
+			table.insert(descriptionParts, webhookMessage)
+		end
+
+		if webhookIncludeNick then
+			table.insert(descriptionParts, "**Player:** " .. LocalPlayer.Name .. " (@" .. LocalPlayer.DisplayName .. ")")
+		end
+
+		if webhookIncludeInviteLink then
+			table.insert(descriptionParts, "**Entrar no servidor:** " .. getServerInviteLink())
+		end
+
+		if #descriptionParts == 0 then
+			Rayfield:Notify({
+				Title = "Webhook",
+				Content = "Escreva uma mensagem ou ative pelo menos uma opção (nick/link) antes de enviar.",
+				Duration = 6,
+			})
+			return
+		end
+
+		local payload = {
+			username = "Yazy Hub",
+			embeds = {
+				{
+					title = "Yazy Hub — Notificação",
+					description = table.concat(descriptionParts, "\n\n"),
+					color = 9109759, -- roxo, combinando com o tema
+				}
+			}
+		}
+
+		local ok, encoded = pcall(function()
+			return game:GetService("HttpService"):JSONEncode(payload)
+		end)
+
+		if not ok then
+			Rayfield:Notify({
+				Title = "Webhook",
+				Content = "Falha ao montar a mensagem. Tente novamente.",
+				Duration = 5,
+			})
+			return
+		end
+
+		task.spawn(function()
+			local success, result = pcall(function()
+				return httpRequestFunc({
+					Url = webhookUrl,
+					Method = "POST",
+					Headers = {
+						["Content-Type"] = "application/json",
+					},
+					Body = encoded,
+				})
+			end)
+
+			if success then
+				Rayfield:Notify({
+					Title = "Webhook",
+					Content = "Mensagem enviada com sucesso!",
+					Duration = 5,
+				})
+			else
+				warn("Yazy Hub | Webhook erro: " .. tostring(result))
+				Rayfield:Notify({
+					Title = "Webhook",
+					Content = "Falha ao enviar. Verifique a URL e tente novamente.",
+					Duration = 6,
+				})
+			end
+		end)
+	end
+
+	----------------------------------------------------------------
+	-- TOGGLES — ABA AUTO-FARM
+	----------------------------------------------------------------
+	FarmTab:CreateToggle({
+		Name = "Auto-Farm",
+		CurrentValue = false,
+		Flag = "YazyHub_AutoFarm",
+		Callback = function(Value)
+			autoFarmEnabled = Value
+			if Value then
+				startAutoFarm()
+			else
+				stopAutoFarm()
+			end
+		end,
+	})
+
+	FarmTab:CreateParagraph({
+		Title = "Como funciona",
+		Content = "Fica parado na zona segura (com anti-afk automático) até o jogo te puxar para o buraco negro. Quando isso acontece, trava no ponto de farm até você morrer ou ser teleportado, e reinicia o ciclo sozinho — inclusive após a morte."
+	})
+
+	----------------------------------------------------------------
+	-- TOGGLES — ABA UTILIDADES
+	----------------------------------------------------------------
+	local LockToggle = UtilTab:CreateToggle({
 		Name = "Lock",
 		CurrentValue = false,
 		Flag = "YazyHub_Lock",
@@ -684,21 +1200,37 @@ PlayLoadingScreen(function()
 		end,
 	})
 
-	local DodgeFarmToggle = Tab:CreateToggle({
-		Name = "Farm Automático",
+	local AntiBlackHoleToggle = UtilTab:CreateToggle({
+		Name = "Anti-Buraco Negro (andar livre)",
 		CurrentValue = false,
-		Flag = "YazyHub_DodgeFarm",
+		Flag = "YazyHub_AntiBlackHole",
 		Callback = function(Value)
-			dodgeFarmEnabled = Value
+			antiBlackHoleEnabled = Value
 			if Value then
-				startDodgeFarm()
+				startAntiBlackHole()
 			else
-				stopDodgeFarm()
+				stopAntiBlackHole()
 			end
 		end,
 	})
 
-	local AntiAfkToggle = Tab:CreateToggle({
+	local AntiVoidToggle = UtilTab:CreateToggle({
+		Name = "Anti-Void / Anti-Dano",
+		CurrentValue = false,
+		Flag = "YazyHub_AntiVoid",
+		Callback = function(Value)
+			antiVoidEnabled = Value
+			if Value then
+				startAntiVoid()
+			else
+				stopAntiVoid()
+			end
+		end,
+	})
+
+	UtilTab:CreateSection("Geral")
+
+	local AntiAfkToggle = UtilTab:CreateToggle({
 		Name = "Anti-AFK",
 		CurrentValue = false,
 		Flag = "YazyHub_AntiAfk",
@@ -712,14 +1244,89 @@ PlayLoadingScreen(function()
 		end,
 	})
 
+	local EspToggle = UtilTab:CreateToggle({
+		Name = "ESP de Players",
+		CurrentValue = false,
+		Flag = "YazyHub_Esp",
+		Callback = function(Value)
+			espEnabled = Value
+			if Value then
+				startEsp()
+			else
+				stopEsp()
+			end
+		end,
+	})
+
 	-- Reinicia o Lock automaticamente caso o personagem morra/respawn enquanto ativado
-	-- (o Farm Automático já cuida do próprio respawn dentro de startDodgeFarm)
+	-- (Auto-Farm e Anti-Void já cuidam do próprio respawn em suas respectivas funções)
 	LocalPlayer.CharacterAdded:Connect(function()
 		task.wait(1)
 		if lockEnabled and not lockConnection then
 			startLock()
 		end
 	end)
+
+	----------------------------------------------------------------
+	-- ELEMENTOS — ABA WEBHOOK
+	-- Nada aqui é enviado automaticamente: só quando o usuário clica em
+	-- "Enviar Mensagem".
+	----------------------------------------------------------------
+	WebhookTab:CreateInput({
+		Name = "URL do Webhook",
+		CurrentValue = "",
+		PlaceholderText = "https://discord.com/api/webhooks/...",
+		Ext = true,
+		RemoveTextAfterFocusLost = false,
+		Callback = function(Value)
+			webhookUrl = Value
+		end,
+	})
+
+	WebhookTab:CreateInput({
+		Name = "Mensagem personalizada",
+		CurrentValue = "",
+		PlaceholderText = "Escreva sua mensagem (opcional)",
+		Ext = true,
+		RemoveTextAfterFocusLost = false,
+		Callback = function(Value)
+			webhookMessage = Value
+		end,
+	})
+
+	WebhookTab:CreateSection("O que incluir")
+
+	WebhookTab:CreateToggle({
+		Name = "Incluir meu nick",
+		CurrentValue = true,
+		Flag = "YazyHub_WebhookIncludeNick",
+		Callback = function(Value)
+			webhookIncludeNick = Value
+		end,
+	})
+
+	WebhookTab:CreateToggle({
+		Name = "Incluir link para entrar no servidor",
+		CurrentValue = false,
+		Flag = "YazyHub_WebhookIncludeInvite",
+		Callback = function(Value)
+			webhookIncludeInviteLink = Value
+		end,
+	})
+
+	WebhookTab:CreateSection("Enviar")
+
+	WebhookTab:CreateButton({
+		Name = "Enviar Mensagem",
+		Callback = function()
+			sendWebhook()
+		end,
+	})
+
+	WebhookTab:CreateParagraph({
+		Title = "Aviso",
+		Content = "Nada é enviado automaticamente. A mensagem só é disparada quando você clica no botão acima."
+	})
 
 	----------------------------------------------------------------
 	-- BOTÃO FLUTUANTE "Y" (60x60) — reabre a UI quando minimizada
